@@ -1,24 +1,31 @@
 // Ледяной экспресс: состояние игры, интро, таймер, взаимодействия, концовки.
 import * as THREE from 'three';
 import { initMaterials, M } from './materials.js';
-import { Train, Z } from './train.js';
+import { Train, Z, START } from './train.js';
 import { Env } from './env.js';
 import { Player } from './player.js';
 import { Input } from './input.js';
 import { TrainSfx } from './trainAudio.js';
 import { UI } from './ui.js';
-import { PUZZLES, WIRES, RIGHT_WIRE, ITEMS, RIGHT_ITEM, RADIO, RADIO_TIMED, selfCheck } from './data.js';
+import { PUZZLES, PUZZLE_ORDER, KEY_NOTES, NOTE_CARS, WIRES, RIGHT_WIRE, ITEMS, RIGHT_ITEM, RADIO, RADIO_TIMED, selfCheck } from './data.js';
 import { buildDispatcher } from './people.js';
 import { rayBlocked } from './physics.js';
 import { clamp, rand, pick, shuffle, isTouchDevice, fmtTime, angleDiff } from './util.js';
 
-const TOTAL = 300;   // секунд до удара
+const TOTAL = 240;   // секунд до удара (4 минуты)
 const SPEED = 15;    // м/с (54 км/ч)
 const PENALTY = 30;  // секунд за ошибку
 const JOINT = 25;    // стык рельсов, м
-const START = { x: 0, z: 12.4, yaw: 0 };
 const SKEY = 'iceExpress.settings.v1';
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const PANELS = ['ov-wires', 'ov-lock', 'ov-code', 'ov-breaker'];
+const NOTE_IDS = ['padlock', 'K3', 'breaker', 'K2', 'wire', 'card', 'stop'];
+const DOORS = {
+  d54: { label: 'Заперто · навесной кодовый замок', msg: 'Дверь в вагон 4 закрыта на навесной кодовый замок: слово из 6 русских букв.' },
+  d43: { label: 'Заперто · щиток рубильников слева', msg: 'Дверь в вагон 3 заперта. Слева щиток с десятью рубильниками — отпирает только один.' },
+  d32: { label: 'Заперто · щиток с проводами слева', msg: 'Дверь в вагон 2 заперта. Слева щиток с проводами — перерезать нужно правильный.' },
+  d21: { label: 'Заперто · замок слева от двери', msg: 'Дверь в кабину заперта. Слева комбинированный замок.' },
+};
 
 function loadSettings() {
   const def = { volume: 0.8, sens: 1, quality: 'auto' };
@@ -154,7 +161,7 @@ class Game {
   // ======================= МЕНЮ =======================
   toMenu() {
     this.mode = 'menu';
-    for (const id of ['ov-pause', 'ov-end', 'ov-book', 'ov-wires', 'ov-lock', 'ov-code', 'ov-intro', 'ov-resume']) this.ui.hide(id);
+    for (const id of ['ov-pause', 'ov-end', 'ov-book', ...PANELS, 'ov-intro', 'ov-resume']) this.ui.hide(id);
     this.ui.hud(false); this.ui.bars(false); this.ui.fade(false); this.ui.red(0); this.ui.frost(0);
     this.input.exitLock();
     this.input.keyHandler = null;
@@ -165,14 +172,24 @@ class Game {
   }
 
   newState() {
-    const spots = shuffle(this.train.spots.slice());
-    this.train.spots.forEach((s) => { s.item = null; s.searched = false; });
-    const items = shuffle(Object.keys(ITEMS));
-    items.forEach((k, i) => { spots[i].item = k; });
+    const T = this.train;
+    for (const s of T.spots) { s.content = null; s.searched = false; }
+    const free = (car) => T.spots.filter((s) => s.car === car && !s.content);
+    // листки с шифрами и записки с ключами — каждый раз в новых местах
+    for (const id of NOTE_IDS) {
+      for (const car of shuffle(NOTE_CARS[id].slice())) {
+        const f = free(car);
+        if (f.length) { pick(f).content = { note: id }; break; }
+      }
+    }
+    // предметы для замка кабины — в служебном вагоне
+    const spots2 = shuffle(free(2));
+    shuffle(Object.keys(ITEMS)).forEach((k, i) => { if (spots2[i]) spots2[i].content = { item: k }; });
     return {
-      left: TOTAL, mistakes: 0, door1: false, door2: false, stopped: false,
-      solved: { wire: false, card: false, stop: false }, inv: [], cut: [], draft: '',
-      radio: new Set(), searched: 0, startedAt: performance.now(),
+      left: TOTAL, mistakes: 0, stopped: false,
+      solved: { padlock: false, breaker: false, wire: false, card: false, stop: false },
+      notes: [], inv: [], cut: [], burnt: [], draft: '',
+      radio: new Set(), startedAt: performance.now(),
     };
   }
 
@@ -184,6 +201,10 @@ class Game {
       m.left.scale.y = 1; m.left.position.x = -0.1; m.left.rotation.z = Math.PI / 2;
       m.right.scale.y = 1; m.right.position.x = 0.1; m.right.rotation.z = Math.PI / 2;
     }
+    T.breaker.draw(-1, []);
+    T.padlock.position.copy(T.padlockHome);
+    T.padlock.rotation.set(0, 0, 0);
+    this.padDrop = null;
     T.cardLed.material = M.redLed;
     T.brakeLed.material = M.redLed;
   }
@@ -203,6 +224,8 @@ class Game {
     this.gs = this.newState();
     this.resetTrain();
     this.resetDispatcher();
+    // без интро (перезапуск) машиниста в кабине быть не должно
+    this.disp.root.visible = !restart;
     this.dist = TOTAL * SPEED; this.distVis = this.dist; this.vNow = SPEED;
     this.jointAcc = 0;
     this.ui.inv([]);
@@ -239,8 +262,8 @@ class Game {
     if (t < 6) {
       // снаружи: поезд мчится по снегам
       const k = t / 6;
-      C.position.set(7.5 - k * 1.5, 2.0 + Math.sin(t * 0.8) * 0.2, 22 - k * 34);
-      look(0, 0.6, -8 - k * 6);
+      C.position.set(7.5 - k * 1.5, 2.0 + Math.sin(t * 0.8) * 0.2, 54 - k * 66);
+      look(0, 0.6, 24 - k * 38);
       once('title', () => this.ui.introText('ЛЕДЯНОЙ ЭКСПРЕСС', ''));
       once('horn', () => this.sfx.horn(1.8, 0.4));
       if (t > 4.8) once('t0', () => this.ui.introText('', ''));
@@ -250,7 +273,7 @@ class Game {
       const k = (t - 6) / 4;
       C.position.set(6 - k * 3.5, 3 + k * 2, oz + 60 - k * 28);
       look(0, 5, oz);
-      once('s1', () => this.ui.introText('', 'Впереди ущелье. Его перегородила ледяная глыба. До удара — 4,5 км.'));
+      once('s1', () => this.ui.introText('', `Впереди ущелье. Его перегородила ледяная глыба. До удара — ${(TOTAL * SPEED / 1000).toFixed(1).replace('.', ',')} км.`));
     } else if (t < 14.5) {
       // кабина: диспетчер
       C.position.set(0.95, 1.62, -25.0);
@@ -285,14 +308,16 @@ class Game {
 
   beginPlay() {
     this.mode = 'play';
+    this.disp.root.visible = false;
     this.ui.hud(true);
     this.player.place(START.x, 0, START.z, START.yaw);
     this.player.pitch = -0.05;
     this.ensureLock();
     this.resize();
     this.ui.goals(this.gs);
-    setTimeout(() => this.ui.msg(this.input.touchMode ? 'Открой книгу шифров — кнопка «📖 Книга» вверху.' : 'Открой книгу шифров — <b>Tab</b>. В ней все коды сразу.', '', 6), 700);
-    setTimeout(() => this.say(RADIO_TIMED[0][1], 3.5), 2500);
+    clearTimeout(this.tHello); clearTimeout(this.tHelloRadio);
+    this.tHello = setTimeout(() => this.ui.msg(`Шифры и ключи спрятаны по вагонам — обыскивай полки, сумки, ящики. Найденное само записывается в книгу (${this.input.touchMode ? '«📖 Книга»' : '<b>Tab</b>'}).`, '', 7), 700);
+    this.tHelloRadio = setTimeout(() => { if (this.timeRuns()) this.say(RADIO_TIMED[0][1], 3.5); }, 2500);
     this.gs.radio.add(RADIO_TIMED[0][0]);
   }
 
@@ -338,8 +363,8 @@ class Game {
     if (this.mode === 'menu') {
       this.menuT += dt;
       const a = this.menuT * 0.05;
-      this.camera.position.set(Math.cos(a) * 11 + 2, 3.2 + Math.sin(this.menuT * 0.3) * 0.4, -8 + Math.sin(a) * 18);
-      this.camera.lookAt(0, 0.8, -8);
+      this.camera.position.set(Math.cos(a) * 12 + 3, 3.2 + Math.sin(this.menuT * 0.3) * 0.4, 8 + Math.sin(a) * 26);
+      this.camera.lookAt(0, 0.8, 8);
       this.moveWorld(dt, SPEED, 2600);
       this.updateLights(dt, this.camera.position);
       this.input.takeLook(); this.input.clearHits();
@@ -366,7 +391,7 @@ class Game {
     // игра: время идёт в игре, в книге, у панелей и в меню
     const G = this.gs;
     if (this.timeRuns()) {
-      G.left = Math.max(0, G.left - dt);
+      if (!G.solved.stop) G.left = Math.max(0, G.left - dt);
       this.dist = G.left * SPEED;
       const gap = this.distVis - this.dist;
       const extra = clamp(gap * 0.5, 0, 40);
@@ -376,7 +401,7 @@ class Game {
       this.ui.timer(G.left, this.distVis);
       this.timedRadio();
       this.updateCabScreen(dt);
-      if (G.left <= 0) { this.crash(); return; }
+      if (G.left <= 0 && !G.solved.stop) { this.crash(); return; }
     }
     if (this.mode === 'play') {
       this.handleInput();
@@ -388,6 +413,7 @@ class Game {
     }
     this.sway(dt);
     this.animateDoors(dt);
+    this.animatePadlock(dt);
     this.updateLights(dt, P.cam.position);
     this.mixAudio();
     if (this.mode === 'play') this.updatePick();
@@ -427,10 +453,13 @@ class Game {
     const z = this.player.z;
     const k = this.vNow / SPEED;
     let mix;
-    if (z > 0) mix = { engine: 0.05, rumble: 0.24, wind: 0.03 };
-    else if (z > -17) mix = { engine: 0.08, rumble: 0.24, wind: 0.04 };
-    else if (z > -24) mix = { engine: 0.3, rumble: 0.22, wind: 0.05 };
-    else mix = { engine: 0.14, rumble: 0.2, wind: 0.16 };
+    if (z > 15.5) mix = { engine: 0.03, rumble: 0.24, wind: 0.03 };      // вагоны 5 и 4
+    else if (z > 0) mix = { engine: 0.05, rumble: 0.24, wind: 0.03 };    // вагон 3
+    else if (z > -17) mix = { engine: 0.08, rumble: 0.24, wind: 0.04 };  // вагон 2
+    else if (z > -24) mix = { engine: 0.3, rumble: 0.22, wind: 0.05 };   // машинное отделение
+    else mix = { engine: 0.14, rumble: 0.2, wind: 0.16 };                // кабина
+    // в переходах между вагонами — грохот и ветер
+    if (['gapA', 'gapB', 'gapC', 'gapD'].some((g) => z > Z[g][0] && z < Z[g][1])) { mix.rumble = 0.3; mix.wind = 0.14; }
     this.sfx.trainMix({ ...mix, speed: k });
     this.ui.frost(z < -24 ? 0.35 : 0);
   }
@@ -476,6 +505,7 @@ class Game {
     const lenient = this.input.touchMode ? 0.11 : 0.05;
     for (const it of this.train.inter) {
       if (it.kind === 'door' && this.train.doors[it.id].open) continue;
+      if (it.kind === 'padlock' && this.gs.solved.padlock) continue;
       const p = it.pos;
       const vx = p.x - o.x, vy = p.y - o.y, vz = p.z - o.z;
       const d = Math.hypot(vx, vy, vz);
@@ -498,11 +528,17 @@ class Game {
   label(it) {
     const G = this.gs;
     switch (it.kind) {
-      case 'door': return it.id === 'door1' ? 'Заперто · щиток с проводами слева' : 'Заперто · замок слева от двери';
-      case 'wires': return G.door1 ? 'Щиток (дверь уже открыта)' : 'Открыть щиток с проводами';
-      case 'lock': return G.door2 ? 'Замок (дверь открыта)' : 'Приложить предмет к замку';
+      case 'door': return DOORS[it.id].label;
+      case 'padlock': return 'Навесной кодовый замок';
+      case 'breaker': return G.solved.breaker ? 'Щиток (дверь уже открыта)' : 'Открыть щиток рубильников';
+      case 'wires': return G.solved.wire ? 'Щиток (дверь уже открыта)' : 'Открыть щиток с проводами';
+      case 'lock': return G.solved.card ? 'Замок (дверь открыта)' : 'Приложить предмет к замку';
       case 'brake': return G.stopped ? 'Тормоз' : 'Пульт экстренного тормоза';
-      case 'spot': return it.ref.searched ? (it.ref.item ? it.ref.label : 'Здесь пусто') : it.ref.label;
+      case 'spot': {
+        const s = it.ref;
+        if (s.searched && !s.content) return 'Здесь пусто';
+        return s.car === 2 ? s.label : `Осмотреть: ${s.label.toLowerCase()}`;
+      }
       case 'stopcock': return 'Дёрнуть стоп-кран';
       case 'radio': return 'Рация';
       default: return 'Осмотреть';
@@ -514,17 +550,23 @@ class Game {
     switch (it.kind) {
       case 'door':
         this.sfx.click(0.4);
-        this.ui.msg(it.id === 'door1' ? 'Дверь заперта. Слева щиток с проводами — нужно перерезать правильный.' : 'Дверь в кабину заперта. Слева комбинированный замок.');
+        this.ui.msg(DOORS[it.id].msg);
         return;
+      case 'padlock':
+        if (G.solved.padlock) return;
+        return this.openCode('padlock');
+      case 'breaker':
+        if (G.solved.breaker) { this.ui.msg('Дверь уже открыта.'); return; }
+        return this.openBreakers();
       case 'wires':
-        if (G.door1) { this.ui.msg('Дверь уже открыта.'); return; }
+        if (G.solved.wire) { this.ui.msg('Дверь уже открыта.'); return; }
         return this.openWires();
       case 'lock':
-        if (G.door2) { this.ui.msg('Дверь уже открыта.'); return; }
+        if (G.solved.card) { this.ui.msg('Дверь уже открыта.'); return; }
         return this.openLockPanel();
       case 'brake':
-        if (G.stopped) return;
-        return this.openCode();
+        if (G.stopped || G.solved.stop) return;
+        return this.openCode('stop');
       case 'spot': return this.search(it.ref);
       case 'stopcock':
         this.sfx.clank(0.4);
@@ -540,19 +582,30 @@ class Game {
   search(s) {
     const G = this.gs;
     this.sfx.paper();
-    if (s.searched && !s.item) { this.ui.msg('Здесь пусто.'); return; }
+    if (s.searched && !s.content) { this.ui.msg('Здесь пусто.'); return; }
     s.searched = true;
-    if (s.item) {
-      const k = s.item;
-      s.item = null;
+    const c = s.content;
+    s.content = null;
+    if (c && c.note) {
+      G.notes.push(c.note);
+      this.sfx.pickup();
+      const where = this.input.touchMode ? '«📖 Книга»' : '<b>Tab</b>';
+      const text = KEY_NOTES[c.note]
+        ? `Записка с ключом <b>${KEY_NOTES[c.note].label}</b> (${KEY_NOTES[c.note].size}) — переписана в книгу, ${where}.`
+        : `Листок с шифром: <b>${PUZZLES[c.note].title.toLowerCase()}</b> — переписан в книгу, ${where}.`;
+      this.ui.msg(text, 'good', 4.5);
+      this.ui.goals(G);
+      return;
+    }
+    if (c && c.item) {
+      const k = c.item;
       G.inv.push(k);
-      G.searched++;
       this.ui.inv(G.inv);
       this.sfx.pickup();
       this.ui.msg(`Найдено: <b>${ITEMS[k].name}</b>. ${ITEMS[k].desc}`, 'good', 3.5);
       return;
     }
-    this.ui.msg(pick(['Ничего полезного.', 'Пусто — только пыль и старые газеты.', 'Ничего, что открыло бы дверь.']));
+    this.ui.msg(pick(['Ничего полезного.', 'Пусто — только пыль и крошки.', 'Ничего. Ищи дальше.']));
   }
 
   // ---------------- панели (время идёт!) ----------------
@@ -562,29 +615,116 @@ class Game {
     this.ui.setPrompt(null);
   }
   closePanel() {
-    for (const id of ['ov-wires', 'ov-lock', 'ov-code']) this.ui.hide(id);
+    for (const id of PANELS) this.ui.hide(id);
     this.input.keyHandler = null;
     if (this.mode === 'panel') { this.mode = 'play'; this.ensureLock(); }
+  }
+  panelKeys() {
+    return (e) => {
+      if (e.code === 'Escape') { this.closePanel(); return true; }
+      if (e.code === 'Tab') { this.openBook(true); return true; }
+      return false;
+    };
+  }
+  // после решения: закрыть панель и дать диспетчеру позлиться
+  afterSolve(lines, delay = 700) {
+    setTimeout(() => {
+      if (this.mode === 'panel') this.closePanel();
+      if (this.timeRuns()) this.say(pick(lines), 3);
+    }, delay);
+  }
+
+  // навесной замок (кириллица) и пульт тормоза (латиница)
+  openCode(id) {
+    const p = PUZZLES[id];
+    const len = [...p.word].length;
+    this.enterPanel();
+    this.input.keyHandler = (e) => this.ui.codeKeyEvent(e);
+    const title = id === 'padlock' ? `Навесной замок · дверь в вагон 4 · ${len} букв` : `Экстренный тормоз · код ${len} букв`;
+    this.ui.openCode(len, (w) => this.submitCode(id, w), p.alpha, title);
+  }
+  submitCode(id, w) {
+    const G = this.gs;
+    if (G.solved[id]) return;
+    if (w !== PUZZLES[id].word) {
+      this.ui.codeResult(false);
+      this.sfx.buzz();
+      this.penalty('wrongCode');
+      return;
+    }
+    this.ui.codeResult(true);
+    this.sfx.unlock();
+    G.solved[id] = true;
+    this.ui.goals(G);
+    if (id === 'stop') {
+      this.train.brakeLed.material = M.greenLed;
+      setTimeout(() => { if (this.timeRuns()) { this.closePanel(); this.win(); } }, 700);
+      return;
+    }
+    // замок раскрывается и падает, дверь отъезжает
+    this.padDrop = { t: 0 };
+    this.ui.msg('Замок раскрылся — дверь в вагон 4 открыта!', 'good', 4);
+    this.afterSolve(RADIO.open);
+  }
+  animatePadlock(dt) {
+    const D = this.padDrop;
+    if (!D || D.done) return;
+    const pl = this.train.padlock, h = this.train.padlockHome;
+    D.t += dt;
+    const fallT = Math.sqrt((h.y - 0.05) / 4.9);
+    const k = Math.min(1, D.t / fallT);
+    pl.position.set(h.x + 0.06 * k, Math.max(0.05, h.y - 4.9 * D.t * D.t), h.z + 0.3 * k);
+    pl.rotation.set(k * 1.45, 0, k * 0.7);
+    if (D.t > 0.25 && !D.door) { D.door = true; this.openDoor('d54'); }
+    if (D.t >= fallT) { D.done = true; this.sfx.clank(0.35); }
+  }
+
+  openBreakers() {
+    this.enterPanel();
+    this.input.keyHandler = this.panelKeys();
+    this.ui.openBreakers(this.gs.burnt, (i, btn) => this.pullBreaker(i, btn));
+  }
+  pullBreaker(i, btn) {
+    const G = this.gs;
+    if (G.solved.breaker || G.burnt.includes(i)) return;
+    this.sfx.clank(0.3);
+    if (i === PUZZLES.breaker.answer - 1) {
+      G.solved.breaker = true;
+      btn.classList.add('down');
+      this.train.breaker.draw(i, G.burnt);
+      this.openDoor('d43');
+      this.ui.msg(`Рубильник №${i + 1} — замок щёлкнул, дверь в вагон 3 открыта!`, 'good', 4);
+      this.ui.goals(G);
+      this.afterSolve(RADIO.open);
+    } else {
+      G.burnt.push(i);
+      btn.classList.add('burnt');
+      this.train.breaker.draw(-1, G.burnt);
+      this.sfx.zap();
+      this.ui.shake('ov-breaker');
+      this.ui.msg(`Рубильник №${i + 1} — искры! Не тот.`, 'bad');
+      this.penalty('wrongBreaker');
+    }
   }
 
   openWires() {
     this.enterPanel();
-    this.input.keyHandler = (e) => { if (e.code === 'Escape') { this.closePanel(); return true; } if (e.code === 'Tab') { this.openBook(true); return true; } return false; };
+    this.input.keyHandler = this.panelKeys();
     this.ui.openWires(this.gs.cut, (id, btn) => this.cutWire(id, btn));
   }
   cutWire(id, btn) {
     const G = this.gs;
-    if (G.door1 || G.cut.includes(id)) return;
+    if (G.solved.wire || G.cut.includes(id)) return;
     G.cut.push(id);
     btn.classList.add('cut');
     this.train.cutWire(id);
     this.sfx.snip();
     if (id === RIGHT_WIRE) {
-      G.door1 = true; G.solved.wire = true;
-      this.openDoor('door1');
+      G.solved.wire = true;
+      this.openDoor('d32');
       this.ui.msg('Жёлтый! Замок щёлкнул — дверь в вагон 2 открыта.', 'good', 4);
-      setTimeout(() => { this.closePanel(); this.say(pick(RADIO.door1), 3); }, 700);
       this.ui.goals(G);
+      this.afterSolve(RADIO.open);
     } else {
       this.sfx.zap();
       this.ui.shake('ov-wires');
@@ -594,20 +734,20 @@ class Game {
 
   openLockPanel() {
     this.enterPanel();
-    this.input.keyHandler = (e) => { if (e.code === 'Escape') { this.closePanel(); return true; } if (e.code === 'Tab') { this.openBook(true); return true; } return false; };
+    this.input.keyHandler = this.panelKeys();
     this.ui.openLock(this.gs.inv, (k) => this.useItem(k));
   }
   useItem(k) {
     const G = this.gs;
-    if (G.door2) return;
+    if (G.solved.card) return;
     if (k === RIGHT_ITEM) {
-      G.door2 = true; G.solved.card = true;
+      G.solved.card = true;
       this.sfx.cardOk();
       this.train.cardLed.material = M.greenLed;
-      this.openDoor('door2');
+      this.openDoor('d21');
       this.ui.msg('Ключ-карта подошла — дверь в кабину открыта!', 'good', 4);
-      setTimeout(() => { this.closePanel(); this.say(pick(RADIO.door2), 3); }, 600);
       this.ui.goals(G);
+      this.afterSolve(RADIO.door21, 600);
     } else {
       this.sfx.buzz();
       this.ui.shake('ov-lock');
@@ -616,33 +756,14 @@ class Game {
     }
   }
 
-  openCode() {
-    this.enterPanel();
-    this.input.keyHandler = (e) => this.ui.codeKeyEvent(e);
-    this.ui.openCode(PUZZLES.stop.word.length, (w) => this.submitCode(w));
-  }
-  submitCode(w) {
-    if (w === PUZZLES.stop.word) {
-      this.ui.codeResult(true);
-      this.sfx.unlock();
-      this.gs.solved.stop = true;
-      this.train.brakeLed.material = M.greenLed;
-      setTimeout(() => { this.closePanel(); this.win(); }, 700);
-    } else {
-      this.ui.codeResult(false);
-      this.sfx.buzz();
-      this.penalty('wrongCode');
-    }
-  }
-
   penalty(kind) {
     const G = this.gs;
     G.left = Math.max(0, G.left - PENALTY);
     G.mistakes++;
-    this.ui.penalty();
+    this.ui.penalty(PENALTY);
     this.sfx.rev();
     this.shake = Math.max(this.shake, 0.6);
-    setTimeout(() => { this.say(pick(RADIO[kind]), 3); setTimeout(() => this.sfx.laugh(0.4), 1500); }, 500);
+    setTimeout(() => { if (!this.timeRuns()) return; this.say(pick(RADIO[kind]), 3); setTimeout(() => this.sfx.laugh(0.4), 1500); }, 500);
   }
 
   openDoor(id) {
@@ -666,7 +787,7 @@ class Game {
   openBook(fromPanel = false) {
     if (!this.gs) return;
     this.bookFrom = fromPanel ? this.mode : 'play';
-    if (fromPanel) for (const id of ['ov-wires', 'ov-lock', 'ov-code']) if (this.ui.isOpen(id)) { this.bookPanel = id; this.ui.hide(id); }
+    if (fromPanel) for (const id of PANELS) if (this.ui.isOpen(id)) { this.bookPanel = id; this.ui.hide(id); }
     this.prevKeyHandler = this.input.keyHandler;
     this.mode = 'book';
     this.input.exitLock();
@@ -692,6 +813,8 @@ class Game {
     G.stopped = true;
     this.ui.goals(G);
     this.mode = 'ending';
+    for (const id of ['ov-book', ...PANELS, 'ov-pause']) this.ui.hide(id);
+    this.input.keyHandler = null;
     this.input.exitLock();
     this.ui.setPrompt(null);
     this.ending = { win: true, t: 0, v0: this.vNow, d0: this.distVis };
@@ -707,7 +830,7 @@ class Game {
     this.mode = 'crash';
     this.input.exitLock();
     this.ui.setPrompt(null);
-    for (const id of ['ov-book', 'ov-wires', 'ov-lock', 'ov-code', 'ov-pause']) this.ui.hide(id);
+    for (const id of ['ov-book', ...PANELS, 'ov-pause']) this.ui.hide(id);
     this.input.keyHandler = null;
     this.ending = { win: false, t: 0 };
     this.distVis = 0; this.vNow = 0;
@@ -769,10 +892,12 @@ class Game {
     const G = this.gs;
     this.ui.hud(false);
     this.ui.red(0); this.ui.frost(0);
-    const solved = Object.values(G.solved).filter(Boolean).length;
+    const solved = PUZZLE_ORDER.filter((id) => G.solved[id]).length;
+    const notes = `${G.notes.length} из ${NOTE_IDS.length}`;
+    const far = G.solved.card ? 'до кабины' : G.solved.wire ? 'до вагона 2' : G.solved.breaker ? 'до вагона 3' : G.solved.padlock ? 'до вагона 4' : 'остался в вагоне 5';
     const stats = win
-      ? [['Осталось до удара', fmtTime(Math.ceil(G.left))], ['Остановились в', `${Math.max(1, Math.round(this.distVis))} м от глыбы`], ['Ошибок (−30 с)', String(G.mistakes)]]
-      : [['Решено шифров', `${solved} из 3`], ['Ошибок (−30 с)', String(G.mistakes)], ['Дальше всего добрался', G.door2 ? 'до кабины' : G.door1 ? 'до вагона 2' : 'вагон 3']];
+      ? [['Осталось до удара', fmtTime(Math.ceil(G.left))], ['Остановились в', `${Math.max(1, Math.round(this.distVis))} м от глыбы`], ['Найдено записок', notes], ['Ошибок (−30 с)', String(G.mistakes)]]
+      : [['Решено шифров', `${solved} из ${PUZZLE_ORDER.length}`], ['Найдено записок', notes], ['Ошибок (−30 с)', String(G.mistakes)], ['Добрался', far]];
     if (win) this.say(RADIO.win[0], 3.5);
     this.ui.end(win, stats, this.distVis);
   }

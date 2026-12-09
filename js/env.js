@@ -158,11 +158,17 @@ export class Env {
     // падающий снег
     const NF = 1600;
     const fp = new Float32Array(NF * 3);
-    for (let i = 0; i < NF; i++) { fp[i * 3] = this.rr(-35, 35); fp[i * 3 + 1] = this.rr(-1.5, 22); fp[i * 3 + 2] = this.rr(-70, 40); }
+    for (let i = 0; i < NF; i++) { fp[i * 3] = this.rr(-35, 35); fp[i * 3 + 1] = this.rr(-1.5, 22); fp[i * 3 + 2] = this.rr(-70, 60); }
     const fg = new THREE.BufferGeometry();
     fg.setAttribute('position', new THREE.BufferAttribute(fp, 3));
     this.flakes = new THREE.Points(fg, new THREE.PointsMaterial({ map: T.flake, size: 0.14, transparent: true, depthWrite: false, opacity: 0.9, color: 0xeef4ff }));
     this.flakes.frustumCulled = false;
+    // внутри вагонов снега нет: снежинки в габарите поезда отбрасываются
+    this.flakes.material.onBeforeCompile = (sh) => {
+      sh.vertexShader = sh.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
+        { vec3 wp = (modelMatrix * vec4(transformed, 1.0)).xyz;
+          if (abs(wp.x) < 1.58 && wp.y > -0.5 && wp.y < 2.9 && wp.z > -31.2 && wp.z < 45.7) gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`);
+    };
     S.add(this.flakes);
     // препятствие
     this.obstacle = this.makeObstacle();
@@ -353,7 +359,7 @@ export class Env {
       a[i + 2] += d + dt * 2;
       a[i] += Math.sin(this.t * 0.7 + i) * dt * 0.4;
       if (a[i + 1] < -1.5) a[i + 1] += 23.5;
-      if (a[i + 2] > 40) a[i + 2] -= 110;
+      if (a[i + 2] > 60) a[i + 2] -= 130;
     }
     fp.needsUpdate = true;
     // сияние

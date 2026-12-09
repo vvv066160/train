@@ -234,6 +234,51 @@ export function signTexture(text, opts = {}) {
   return t;
 }
 
+function texWine() {
+  const [c, x] = cv(256, 256);
+  x.fillStyle = '#4a1a1e'; x.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 4; i++) {
+    x.fillStyle = 'rgba(20,4,6,0.45)'; x.fillRect(i * 64 + 6, 10, 52, 236);
+    x.strokeStyle = 'rgba(200,160,80,0.55)'; x.lineWidth = 2; x.strokeRect(i * 64 + 10, 16, 44, 224);
+  }
+  x.fillStyle = 'rgba(200,160,80,0.5)'; x.fillRect(0, 0, 256, 4);
+  specks(x, 256, 256, 900, 0.05);
+  return toTex(c, 1.4);
+}
+function texCarpet() {
+  const [c, x] = cv(128, 256);
+  x.fillStyle = '#6a1416'; x.fillRect(0, 0, 128, 256);
+  x.fillStyle = '#c99a4a'; x.fillRect(8, 0, 6, 256); x.fillRect(114, 0, 6, 256);
+  for (let j = 0; j < 8; j++) { x.fillStyle = 'rgba(200,150,70,0.35)'; x.beginPath(); x.moveTo(64, j * 32 + 4); x.lineTo(84, j * 32 + 16); x.lineTo(64, j * 32 + 28); x.lineTo(44, j * 32 + 16); x.fill(); }
+  specks(x, 128, 256, 600, 0.08);
+  return toTex(c, 0.75, 1.5);
+}
+
+// Щиток рубильников: 10 пронумерованных рубильников (перерисовывается)
+export function breakerTexture() {
+  const [c, x] = cv(512, 348);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  const draw = (down = -1, burnt = []) => {
+    x.fillStyle = '#3a3e43'; x.fillRect(0, 0, 512, 348);
+    x.strokeStyle = '#15171a'; x.lineWidth = 8; x.strokeRect(4, 4, 504, 340);
+    for (let i = 0; i < 10; i++) {
+      const col = i % 5, row = Math.floor(i / 5);
+      const cx = 56 + col * 100, cy = 92 + row * 160;
+      x.fillStyle = '#1b1d20'; x.fillRect(cx - 30, cy - 62, 60, 124);
+      const isDown = i === down, isBurnt = burnt.includes(i);
+      x.fillStyle = isBurnt ? '#5a1a14' : '#2a2d31'; x.fillRect(cx - 18, cy - 50, 36, 100);
+      x.fillStyle = isDown ? '#3fbf5a' : isBurnt ? '#c8352a' : '#d8d2c0';
+      x.fillRect(cx - 14, isDown ? cy + 6 : cy - 46, 28, 40);
+      x.fillStyle = '#f2ead0'; x.font = `bold 34px ${UIF}`; x.textAlign = 'center'; x.textBaseline = 'middle';
+      x.fillText(String(i + 1), cx, cy + 78 - (row ? 0 : 0) - 8);
+    }
+    t.needsUpdate = true;
+  };
+  draw();
+  return { tex: t, draw };
+}
+
 // Экран пульта: расстояние до препятствия и скорость (перерисовывается)
 export function makeScreen() {
   const [c, x] = cv(512, 256);
@@ -255,7 +300,7 @@ export function makeScreen() {
     x.fillText(speedKmh < 1 ? 'ТОРМОЗ: ВКЛЮЧЁН' : 'ТОРМОЗ: БЛОКИРОВАН', 236, 214);
     t.needsUpdate = true;
   };
-  draw(4500, 54, false);
+  draw(3600, 54, false);
   return { tex: t, draw };
 }
 
@@ -279,6 +324,17 @@ export function initMaterials() {
   T.moon = texMoon();
   T.flake = texFlake();
 
+  T.wine = texWine();
+  T.carpet = texCarpet();
+  M.wine = lam({ map: T.wine });
+  M.carpet = lam({ map: T.carpet });
+  M.cloth = lam({ color: 0xe9e4d6 });
+  M.woodDark = lam({ map: T.woodPanel, color: 0x7a5236 });
+  M.sofa = lam({ color: 0x7a1f26 });
+  M.sheet = lam({ color: 0xd6d2c4 });
+  M.mattress = lam({ color: 0x7d8aa2 });
+  M.lock = lam({ color: 0x8c8a80, emissive: 0x111111 });
+  M.glassBrown = new THREE.MeshLambertMaterial({ color: 0x5a3a18, transparent: true, opacity: 0.85 });
   M.woodPanel = lam({ map: T.woodPanel });
   M.fabric = lam({ map: T.fabric });
   M.rubber = lam({ map: T.rubber });
